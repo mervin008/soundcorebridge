@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import IOBluetooth
+import ServiceManagement
 
 /// Diagnostics and Bluetooth lifecycle logs for SoundcoreBridge.
 let appLogPath = "/tmp/soundcorebridge.log"
@@ -495,6 +496,7 @@ struct MenuContent: View {
     @State private var editorBands = Array(repeating: UInt8(0x78), count: 8)
     @State private var isEditing = false
     @State private var reportCopied = false
+    @State private var showSettings = false
 
     private let presetColumns = [GridItem(.adaptive(minimum: 120, maximum: 190), spacing: 6)]
     private let bandLabels = ["100", "200", "400", "800", "1.6k", "3.2k", "6.4k", "12.8k"]
@@ -551,6 +553,10 @@ struct MenuContent: View {
 
                 if dev.connected, dev.state != nil, !dev.profile.allowsWrites {
                     readOnlyCard
+                }
+
+                if showSettings {
+                    LoginItemSettings()
                 }
 
                 footerActions
@@ -954,14 +960,11 @@ struct MenuContent: View {
                             .font(.system(size: 9, design: .monospaced))
                             .foregroundStyle(.secondary)
 
-                        Slider(value: bandBinding(index), in: -6...6, step: 0.1) { editing in
+                        EQBandSlider(value: bandBinding(index), tint: tint,
+                                     label: "\(bandLabels[index]) Hz") { editing in
                             isEditing = editing
                             if !editing { sendCustomEQ() }
                         }
-                        .rotationEffect(.degrees(-90))
-                        .frame(width: 110, height: 18)
-                        .frame(width: 38, height: 110)
-                        .tint(tint)
 
                         Text(bandLabels[index])
                             .font(.system(size: 9, weight: .medium, design: .monospaced))
@@ -1004,7 +1007,7 @@ struct MenuContent: View {
 
     private func bandBinding(_ index: Int) -> Binding<Double> {
         Binding(
-            get: { eqDecibels(editorBands[index]) },
+            get: { min(6, max(-6, eqDecibels(editorBands[index]))) },
             set: { editorBands[index] = eqByte(dB: $0) }
         )
     }
@@ -1083,6 +1086,20 @@ struct MenuContent: View {
             .help("Copy a device support report without Bluetooth names or addresses")
 
             Button {
+                showSettings.toggle()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.caption2.weight(.medium))
+                    .padding(6)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(PanelButtonStyle())
+            .hoverHighlight(active: showSettings)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel(showSettings ? "Hide Settings" : "Show Settings")
+            .help("Settings")
+
+            Button {
                 NSApplication.shared.terminate(nil)
             } label: {
                 HStack(spacing: 3) {
@@ -1099,6 +1116,122 @@ struct MenuContent: View {
             .help("Quit SoundcoreBridge")
         }
         .padding(.horizontal, 2)
+    }
+}
+
+private struct LoginItemSettings: View {
+    @State private var status = SMAppService.mainApp.status
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Launch at Login", isOn: Binding(
+                get: { status == .enabled || status == .requiresApproval },
+                set: { setLoginItem(enabled: $0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if status == .requiresApproval {
+                Text("Allow SoundcoreBridge in Login Items to launch it automatically.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Open Login Items") {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+                .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 13))
+        .onAppear { status = SMAppService.mainApp.status }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            status = SMAppService.mainApp.status
+        }
+    }
+
+    private func setLoginItem(enabled: Bool) {
+        let service = SMAppService.mainApp
+        errorMessage = nil
+        do {
+            if enabled {
+                try service.register()
+            } else {
+                try service.unregister()
+            }
+        } catch {
+            errorMessage = "Couldn’t update Launch at Login. \(error.localizedDescription)"
+        }
+        status = service.status
+    }
+}
+
+struct EQBandSlider: View {
+    @Binding var value: Double
+    var tint: Color
+    var label: String
+    var onEditingChanged: (Bool) -> Void
+
+    @State private var dragging = false
+    private let knobSize: CGFloat = 12
+
+    var body: some View {
+        GeometryReader { geometry in
+            let travel = geometry.size.height - knobSize
+            let center = geometry.size.width / 2
+            let knobY = knobSize / 2 + (6 - value) / 12 * travel
+
+            ZStack(alignment: .top) {
+                Capsule()
+                    .fill(.secondary.opacity(0.3))
+                    .frame(width: 4, height: travel)
+                    .position(x: center, y: geometry.size.height / 2)
+
+                Circle()
+                    .fill(tint)
+                    .frame(width: knobSize, height: knobSize)
+                    .position(x: center, y: knobY)
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { drag in
+                    if !dragging {
+                        dragging = true
+                        onEditingChanged(true)
+                    }
+                    value = gain(at: drag.location.y, travel: travel)
+                }
+                .onEnded { drag in
+                    value = gain(at: drag.location.y, travel: travel)
+                    dragging = false
+                    onEditingChanged(false)
+                })
+        }
+        .frame(width: 38, height: 110)
+        .accessibilityRepresentation {
+            Slider(value: Binding(
+                get: { value },
+                set: { gain in
+                    value = gain
+                    onEditingChanged(false)
+                }
+            ), in: -6...6, step: 0.1) {
+                Text(label)
+            }
+        }
+    }
+
+    private func gain(at y: CGFloat, travel: CGFloat) -> Double {
+        let fraction = min(1, max(0, (y - knobSize / 2) / travel))
+        return ((6 - 12 * fraction) * 10).rounded() / 10
     }
 }
 
