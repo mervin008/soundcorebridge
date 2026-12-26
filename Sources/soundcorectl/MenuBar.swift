@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import IOBluetooth
+import ServiceManagement
 
 /// Diagnostics and Bluetooth lifecycle logs for SoundcoreBridge.
 let appLogPath = "/tmp/soundcorebridge.log"
@@ -182,24 +183,26 @@ final class DeviceController: ObservableObject {
 
     // MARK: commands
 
-    func setANC(_ mode: ANCMode, level: Int) {
+    func setANC(_ mode: ANCMode, level: Int? = nil, adaptive: Bool = false) {
         let packet: [UInt8]
         do {
             guard connected else { throw ProbeError("device is not connected") }
-            packet = try ancWrite(profile: profile, mode: mode, level: UInt8(clamping: level))
+            packet = try ancWrite(profile: profile, mode: mode, level: level.map { UInt8(clamping: $0) },
+                                  adaptive: adaptive, state: state)
         } catch {
             applog("refused ANC write: \(error)")
             return
         }
         ui {
-            self.requestedLevel = level
+            if let level { self.requestedLevel = level }
             if var s = self.state {
                 s.ancMode = mode.rawValue
-                s.ancLevel = level
+                if let level { s.ancLevel = level }
+                if s.soundSettings != nil { s.soundSettings = Array(packet[9...15]) }
                 self.state = s
             }
         }
-        applog("setANC \(mode.label) level \(level)")
+        applog("setANC \(mode.label)")
         enqueue(packet)
     }
 
@@ -214,7 +217,7 @@ final class DeviceController: ObservableObject {
         }
         ui {
             if var s = self.state {
-                s.eqPreset = id.first
+                s.eqPreset = packet[9]
                 s.eqBands = bands
                 self.state = s
             }
@@ -264,7 +267,23 @@ final class DeviceController: ObservableObject {
                 self.state = nil
                 self.connected = false
             }
-            let preferredChannels = DeviceRegistry.profile(bluetoothName: rawName)?.rfcommChannels ?? []
+            let nameProfile = DeviceRegistry.profile(bluetoothName: rawName)
+            let waitForSystemConnection = nameProfile?.controlProtocol == .r50iNC
+                || RFCOMMLink.r50Channel(device) != nil
+            if waitForSystemConnection && !device.isConnected() {
+                applog("waiting for macOS Bluetooth connection")
+                ui {
+                    self.busy = false
+                    self.connectedChannel = nil
+                    self.status = "Waiting for earbuds to connect"
+                }
+                while running && preferredDeviceAddress() == currentAddress && !device.isConnected() {
+                    Thread.sleep(forTimeInterval: 2)
+                }
+                continue
+            }
+
+            let preferredChannels = nameProfile?.rfcommChannels ?? []
             let link: RFCOMMLink
             let openedChannel: UInt8
             applog("opening control channel on \(currentAddress) (\(rawName))")
@@ -272,7 +291,8 @@ final class DeviceController: ObservableObject {
 
             do {
                 let opened = try RFCOMMLink.openControl(device: device,
-                                                        preferred: preferredChannels)
+                                                        preferred: preferredChannels,
+                                                        requiresConnectedDevice: waitForSystemConnection)
                 link = opened.link
                 openedChannel = opened.channel
             } catch {
@@ -282,7 +302,7 @@ final class DeviceController: ObservableObject {
                     self.busy = false
                     self.status = "No control channel available"
                 }
-                pump(6)
+                if !waitForSystemConnection || device.isConnected() { pump(6) }
                 continue
             }
             applog("channel \(openedChannel) open")
@@ -313,18 +333,19 @@ final class DeviceController: ObservableObject {
 
             guard let identifiedProfile else {
                 applog("IDENTIFICATION FAILED: no valid state response")
+                let isR50 = RFCOMMLink.r50Channel(device) != nil
                 link.close()
                 ui {
                     self.connected = false
                     self.busy = false
-                    self.status = "Could not identify this device"
+                    self.status = isR50 ? "Disconnect other devices and close the phone app" : "Could not identify this device"
                 }
                 pump(3)
                 continue
             }
 
             if identifiedProfile.allowsWrites {
-                applog("device identified — running verified handshake")
+                applog("device identified — setting up controls")
                 do {
                     try handshake(link, profile: identifiedProfile)
                 } catch {
@@ -348,7 +369,8 @@ final class DeviceController: ObservableObject {
             try? link.send(Command(0x01, 0x01))
 
             var lastPoll = Date()
-            while running && !link.wasClosed && preferredDeviceAddress() == currentAddress {
+            while running && !link.wasClosed && preferredDeviceAddress() == currentAddress
+                    && (!waitForSystemConnection || device.isConnected()) {
                 let packets = drain()
                 if !packets.isEmpty {
                     for packet in packets {
@@ -492,6 +514,7 @@ struct MenuContent: View {
     @State private var editorBands = Array(repeating: UInt8(0x78), count: 8)
     @State private var isEditing = false
     @State private var reportCopied = false
+    @State private var showSettings = false
 
     private let presetColumns = [GridItem(.adaptive(minimum: 120, maximum: 190), spacing: 6)]
     private let bandLabels = ["100", "200", "400", "800", "1.6k", "3.2k", "6.4k", "12.8k"]
@@ -499,7 +522,7 @@ struct MenuContent: View {
     /// Everything accented in the popover follows the active listening mode.
     private var tint: Color { modeTint(dev.state?.ancMode, connected: dev.connected) }
     private var battery: Int? {
-        dev.state.map { batteryPercent($0.battery, max: $0.batteryMax) }
+        dev.state?.lowestBatteryPercent
     }
     private var activeModeTitle: String {
         guard let raw = dev.state?.ancMode, let mode = ANCMode(rawValue: raw) else { return "Identifying" }
@@ -507,6 +530,7 @@ struct MenuContent: View {
     }
     private var activePresetKey: String? {
         guard let id = dev.state?.eqPreset, id != eqCustomID.first else { return nil }
+        if dev.profile.controlProtocol == .r50iNC && id == 2 { return "bassbooster" }
         return eqPresetOrder.first(where: { eqPresets[$0.key]?.id.first == id })?.key
     }
     private var activePresetTitle: String {
@@ -547,6 +571,10 @@ struct MenuContent: View {
 
                 if dev.connected, dev.state != nil, !dev.profile.allowsWrites {
                     readOnlyCard
+                }
+
+                if showSettings {
+                    LoginItemSettings()
                 }
 
                 footerActions
@@ -619,7 +647,7 @@ struct MenuContent: View {
                         .lineLimit(1)
 
                     if let state = dev.state {
-                        Text("D\(state.model)  ·  Firmware \(state.firmware)")
+                        Text("\(state.rightBattery == nil ? "D" : "A")\(state.model)  ·  Firmware \(state.firmware)")
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                     } else {
@@ -635,8 +663,8 @@ struct MenuContent: View {
                     if dev.busy {
                         ProgressView().controlSize(.small)
                     } else if let battery {
-                        Text("\(battery)%")
-                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                        Text(dev.state?.batteryLabel ?? "")
+                            .font(.system(size: dev.state?.rightBattery == nil ? 22 : 12, weight: .bold, design: .rounded))
                             .monospacedDigit()
                         Text("BATTERY")
                             .font(.system(size: 8, weight: .bold))
@@ -713,14 +741,20 @@ struct MenuContent: View {
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("\(dev.state?.ancLevel ?? dev.requestedLevel) / 5")
+                        Text(dev.state?.adaptiveANC == true ? "Adaptive" : "\(dev.state?.ancLevel ?? dev.requestedLevel) / 5")
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundStyle(tint)
                     }
 
                     HStack(spacing: 4) {
+                        if dev.profile.controlProtocol == .r50iNC {
+                            Button("Auto") { dev.setANC(.noiseCancelling, adaptive: true) }
+                                .font(.caption.bold())
+                                .foregroundStyle(dev.state?.adaptiveANC == true ? tint : .primary)
+                                .help("Adaptive noise cancelling")
+                        }
                         ForEach(1...5, id: \.self) { level in
-                            let active = (dev.state?.ancLevel ?? dev.requestedLevel) == level
+                            let active = dev.state?.adaptiveANC != true && (dev.state?.ancLevel ?? dev.requestedLevel) == level
                             Button {
                                 dev.setANC(.noiseCancelling, level: level)
                             } label: {
@@ -751,7 +785,7 @@ struct MenuContent: View {
     private func ancModeButton(_ title: String, _ mode: ANCMode, icon: String) -> some View {
         let active = dev.state?.ancMode == mode.rawValue
         return Button {
-            dev.setANC(mode, level: dev.state?.ancLevel ?? 5)
+            dev.setANC(mode, level: dev.profile.controlProtocol == .r50iNC ? nil : dev.state?.ancLevel ?? 5)
         } label: {
             VStack(spacing: 7) {
                 ZStack {
@@ -832,7 +866,7 @@ struct MenuContent: View {
                     LazyVGrid(columns: presetColumns, alignment: .leading, spacing: 6) {
                         ForEach(eqPresetOrder, id: \.key) { preset in
                             let value = eqPresets[preset.key]!
-                            let active = dev.state?.eqPreset == value.id[0]
+                            let active = activePresetKey == preset.key
                             Button {
                                 dev.setEQ(id: value.id, bands: value.bands)
                             } label: {
@@ -864,7 +898,7 @@ struct MenuContent: View {
                     ForEach(quickPresetKeys, id: \.self) { key in
                         if let value = eqPresets[key] {
                             let title = eqPresetOrder.first(where: { $0.key == key })?.title ?? key.capitalized
-                            let active = dev.state?.eqPreset == value.id[0]
+                            let active = activePresetKey == key
                             Button {
                                 dev.setEQ(id: value.id, bands: value.bands)
                             } label: {
@@ -944,14 +978,11 @@ struct MenuContent: View {
                             .font(.system(size: 9, design: .monospaced))
                             .foregroundStyle(.secondary)
 
-                        Slider(value: bandBinding(index), in: -6...6, step: 0.1) { editing in
+                        EQBandSlider(value: bandBinding(index), tint: tint,
+                                     label: "\(bandLabels[index]) Hz") { editing in
                             isEditing = editing
                             if !editing { sendCustomEQ() }
                         }
-                        .rotationEffect(.degrees(-90))
-                        .frame(width: 110, height: 18)
-                        .frame(width: 38, height: 110)
-                        .tint(tint)
 
                         Text(bandLabels[index])
                             .font(.system(size: 9, weight: .medium, design: .monospaced))
@@ -994,7 +1025,7 @@ struct MenuContent: View {
 
     private func bandBinding(_ index: Int) -> Binding<Double> {
         Binding(
-            get: { eqDecibels(editorBands[index]) },
+            get: { min(6, max(-6, eqDecibels(editorBands[index]))) },
             set: { editorBands[index] = eqByte(dB: $0) }
         )
     }
@@ -1073,6 +1104,20 @@ struct MenuContent: View {
             .help("Copy a device support report without Bluetooth names or addresses")
 
             Button {
+                showSettings.toggle()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.caption2.weight(.medium))
+                    .padding(6)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(PanelButtonStyle())
+            .hoverHighlight(active: showSettings)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel(showSettings ? "Hide Settings" : "Show Settings")
+            .help("Settings")
+
+            Button {
                 NSApplication.shared.terminate(nil)
             } label: {
                 HStack(spacing: 3) {
@@ -1089,6 +1134,122 @@ struct MenuContent: View {
             .help("Quit SoundcoreBridge")
         }
         .padding(.horizontal, 2)
+    }
+}
+
+private struct LoginItemSettings: View {
+    @State private var status = SMAppService.mainApp.status
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Launch at Login", isOn: Binding(
+                get: { status == .enabled || status == .requiresApproval },
+                set: { setLoginItem(enabled: $0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if status == .requiresApproval {
+                Text("Allow SoundcoreBridge in Login Items to launch it automatically.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Open Login Items") {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+                .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 13))
+        .onAppear { status = SMAppService.mainApp.status }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            status = SMAppService.mainApp.status
+        }
+    }
+
+    private func setLoginItem(enabled: Bool) {
+        let service = SMAppService.mainApp
+        errorMessage = nil
+        do {
+            if enabled {
+                try service.register()
+            } else {
+                try service.unregister()
+            }
+        } catch {
+            errorMessage = "Couldn’t update Launch at Login. \(error.localizedDescription)"
+        }
+        status = service.status
+    }
+}
+
+struct EQBandSlider: View {
+    @Binding var value: Double
+    var tint: Color
+    var label: String
+    var onEditingChanged: (Bool) -> Void
+
+    @State private var dragging = false
+    private let knobSize: CGFloat = 12
+
+    var body: some View {
+        GeometryReader { geometry in
+            let travel = geometry.size.height - knobSize
+            let center = geometry.size.width / 2
+            let knobY = knobSize / 2 + (6 - value) / 12 * travel
+
+            ZStack(alignment: .top) {
+                Capsule()
+                    .fill(.secondary.opacity(0.3))
+                    .frame(width: 4, height: travel)
+                    .position(x: center, y: geometry.size.height / 2)
+
+                Circle()
+                    .fill(tint)
+                    .frame(width: knobSize, height: knobSize)
+                    .position(x: center, y: knobY)
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { drag in
+                    if !dragging {
+                        dragging = true
+                        onEditingChanged(true)
+                    }
+                    value = gain(at: drag.location.y, travel: travel)
+                }
+                .onEnded { drag in
+                    value = gain(at: drag.location.y, travel: travel)
+                    dragging = false
+                    onEditingChanged(false)
+                })
+        }
+        .frame(width: 38, height: 110)
+        .accessibilityRepresentation {
+            Slider(value: Binding(
+                get: { value },
+                set: { gain in
+                    value = gain
+                    onEditingChanged(false)
+                }
+            ), in: -6...6, step: 0.1) {
+                Text(label)
+            }
+        }
+    }
+
+    private func gain(at y: CGFloat, travel: CGFloat) -> Double {
+        let fraction = min(1, max(0, (y - knobSize / 2) / travel))
+        return ((6 - 12 * fraction) * 10).rounded() / 10
     }
 }
 
@@ -1115,7 +1276,7 @@ struct SoundcoreBridgeApp: App {
                 Image(systemName: "headphones")
                     .renderingMode(.template)
                 Text(dev.connected && dev.state != nil
-                     ? "\(batteryPercent(dev.state!.battery, max: dev.state!.batteryMax))%"
+                     ? "\(dev.state!.lowestBatteryPercent)%"
                      : "Soundcore")
             }
         }

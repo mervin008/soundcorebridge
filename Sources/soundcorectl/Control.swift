@@ -21,6 +21,7 @@ func handshake(_ link: RFCOMMLink, profile: DeviceProfile) throws {
         throw DeviceControlError.unidentifiedModel
     }
     switch controlProtocol {
+    case .r50iNC: return
     case .space2:
         try link.send(Command(0x01, 0x01));               pump(0.4)
         try link.send(Command(0x05, 0x01), payload: [1]); pump(0.6)
@@ -33,7 +34,7 @@ func handshake(_ link: RFCOMMLink, profile: DeviceProfile) throws {
     }
 }
 
-func ancWrite(profile: DeviceProfile, mode: ANCMode, level: UInt8) throws -> [UInt8] {
+func ancWrite(profile: DeviceProfile, mode: ANCMode, level: UInt8?, adaptive: Bool = false, state: DeviceState? = nil) throws -> [UInt8] {
     guard let controlProtocol = profile.controlProtocol else {
         throw DeviceControlError.unidentifiedModel
     }
@@ -41,8 +42,11 @@ func ancWrite(profile: DeviceProfile, mode: ANCMode, level: UInt8) throws -> [UI
         throw DeviceControlError.unsupportedFeature(.soundMode, profile.displayName)
     }
     switch controlProtocol {
+    case .r50iNC:
+        return try R50iNC.soundPacket(mode, level: level, adaptive: adaptive, state: state)
     case .space2:
-        return Frame.encode(Command(0x06, 0x81), payload: ancPayload(mode, level: level))
+        guard !adaptive else { throw ProbeError("Adaptive ANC is only supported on A3959") }
+        return Frame.encode(Command(0x06, 0x81), payload: ancPayload(mode, level: level ?? 5))
     }
 }
 
@@ -57,6 +61,8 @@ func eqWrite(profile: DeviceProfile, id: [UInt8], bands: [UInt8]) throws -> [UIn
         throw DeviceControlError.unsupportedFeature(.customEQ, profile.displayName)
     }
     switch controlProtocol {
+    case .r50iNC:
+        return try R50iNC.eqPacket(id: id, bands: bands)
     case .space2:
         return Frame.encode(Command(0x03, 0x87), payload: eqPayload(id: id, bands: bands))
     }
