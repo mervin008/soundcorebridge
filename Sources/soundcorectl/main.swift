@@ -13,20 +13,21 @@ USAGE
 
 MODES
   selftest               Verify the codec against known-good packets (no headset)
+  status                 Show battery, firmware, sound mode and EQ
   support-report         Read device identity and print a shareable support report
   sdp                    List paired devices and dump SDP service records
   probe                  Open the control channel, send device-info, dump replies
   sweep                  Read-only command sweep: find which commands answer
   watch                  Poll state and print byte-level diffs
   send <cmd> [payload]   Send one packet, e.g. `send 01:01`
-  anc <mode> [--level n] Set ANC: nc | transparency | normal  (level 1-5 for nc)
+  anc <mode> [--level n | --adaptive] Set ANC: nc | transparency | normal  (level 1-5 for nc)
   eq <preset|dB list>    Set EQ: flat|acoustic|bassbooster, or "6,4,2,0,0,-2,-4,-6"
   snap --label <name>    One-shot state read, saved for diffing (releases channel)
   diffs                  Show byte diffs between consecutive snapshots
   gatt                   Scan BLE / dump GATT services
 
 OPTIONS
-  --device <addr>        Bluetooth address (default: first paired Soundcore)
+  --device <addr>        Bluetooth address (default: connected Soundcore first)
   --channel <n>          RFCOMM channel (default: safe auto-detection; allowlist \(defaultControlChannels))
   --duration <s>         probe: seconds to listen (default 8)
   --groups <hex,…>       sweep: command groups to scan (default 01)
@@ -84,6 +85,7 @@ func connect() throws -> RFCOMMLink {
     }
     log("channel  \(channel)")
     link.onPacket = { p in
+        guard ["probe", "watch", "snap", "sweep", "send"].contains(args.mode) else { return }
         collected.append(p)
         log(describe(p))
     }
@@ -111,7 +113,9 @@ func identify(_ link: RFCOMMLink) throws -> (DeviceProfile, DeviceState) {
         pump(1.2) { result != nil }
         if result != nil { break }
     }
-    guard let result else { throw ProbeError("no valid device state returned") }
+    guard let result else {
+        throw ProbeError("No valid state returned. Close the Soundcore phone app and disconnect other hosts, then retry.")
+    }
     return result
 }
 
@@ -163,7 +167,7 @@ func modeSDP() throws {
         let hasRF = r.getRFCOMMChannelID(&ch) == kIOReturnSuccess
         var note = ""
         if hasRF, let why = blockedChannel(ch, device: device) { note = "  << BLOCKED: \(why)" }
-        else if hasRF, allowedChannels.contains(ch) || profileChannels.contains(ch) {
+        else if hasRF, allowedChannels.contains(ch) || profileChannels.contains(ch) || RFCOMMLink.r50Channel(device) == ch {
             note = "  << candidate control channel"
         }
         var classes = "?"
@@ -368,38 +372,23 @@ func modeANC() throws {
     guard let arg = args.pos(0), let mode = ANCMode(arg) else {
         throw ProbeError("usage: space2ctl anc <nc|transparency|normal> [--level 1-5]")
     }
-    let level = UInt8(clamping: args.int("level", 5))
+    let strength = args.str("level").flatMap { UInt8($0) }
+    if args.str("level") != nil && !(1...5).contains(strength ?? 0) {
+        throw ProbeError("ANC level must be 1–5")
+    }
     let link = try connect()
     defer { link.close() }
 
-    let (profile, _) = try identify(link)
-    log("handshake …")
+    let (profile, state) = try identify(link)
     try handshake(link, profile: profile)
-
-    let packet = try ancWrite(profile: profile, mode: mode, level: level)
-    let payload = ancPayload(mode, level: level)
-    log("-> 06:81  \(hex(payload))   (\(mode.label)\(mode == .noiseCancelling ? ", level \(level)" : ""))")
-    try link.send(packet)
-    pump(1.5)
-
-    // Read it back.
-    var confirmed: UInt8?
-    link.onPacket = { p in
-        if p.cmd == Command(0x06, 0x01), p.payload.count >= 1 { confirmed = p.payload[0] }
-        if p.cmd == Command(0x01, 0x01), p.payload.count > 71 { confirmed = p.payload[71] }
+    try link.send(ancWrite(profile: profile, mode: mode, level: strength, adaptive: args.bool("adaptive"), state: state))
+    pump(0.6)
+    let (_, actual) = try identify(link)
+    guard actual.ancMode == mode.rawValue, !args.bool("adaptive") || actual.adaptiveANC,
+          mode != .noiseCancelling || strength == nil || actual.ancLevel == strength.map(Int.init) else {
+        throw ProbeError("Device did not confirm the requested ANC settings")
     }
-    for _ in 0..<4 {
-        try? link.send(Command(0x06, 0x01))
-        pump(1.0) { confirmed != nil }
-        if confirmed != nil { break }
-    }
-    if let c = confirmed {
-        let ok = c == mode.rawValue
-        log(ok ? "confirmed: byte[71] = 0x\(String(format: "%02X", c)) — \(mode.label)"
-               : "NOT applied: device reports 0x\(String(format: "%02X", c))")
-    } else {
-        log("(device did not report state back; listen with `probe`)")
-    }
+    log("confirmed: \(mode.label)")
 }
 
 
@@ -429,58 +418,36 @@ func modeEQ() throws {
     let link = try connect()
     defer { link.close() }
     let (profile, _) = try identify(link)
-    log("handshake …")
     try handshake(link, profile: profile)
 
     let packet = try eqWrite(profile: profile, id: id, bands: bands)
-    log("-> 03:87  preset \(hex(id, separator: "")) bands \(hex(bands))")
+    log("-> \(hex(Array(packet[5...6])))  preset \(hex(Array(packet[9...10]), separator: "")) bands \(hex(bands))")
     log("   (\(bands.map { String(format: "%+.1f", eqDecibels($0)) }.joined(separator: " ")) dB)")
     try link.send(packet)
     pump(1.5)
 
-    var got: [UInt8]?
-    link.onPacket = { p in
-        if p.cmd == Command(0x01, 0x01), p.payload.count > 32 { got = Array(p.payload[25...32]) }
+    let (_, actual) = try identify(link)
+    guard actual.eqBands == bands, actual.eqPreset == packet[9] else {
+        throw ProbeError("Device did not confirm the requested EQ")
     }
-    for _ in 0..<5 {
-        try? link.send(Command(0x01, 0x01))
-        pump(1.0) { got != nil }
-        if got != nil { break }
-    }
-    if let got {
-        log(got == bands ? "confirmed: device reports \(hex(got))"
-                         : "MISMATCH: device reports \(hex(got)), expected \(hex(bands))")
-    } else {
-        log("(no state read back)")
-    }
+    log("confirmed: \(hex(bands))")
 }
 
 
 func modeStatus() throws {
     let link = try connect()
     defer { link.close() }
-    var st: DeviceState?
-    let (_, initialState) = try identify(link)
-    st = initialState
-    link.onPacket = { p in
-        if p.cmd == Command(0x01, 0x01),
-           let s = parseState(p.payload, profile: DeviceRegistry.resolve(state: p.payload, bluetoothName: "")) { st = s }
-    }
-    for _ in 0..<6 {
-        try? link.send(Command(0x01, 0x01))
-        pump(1.2) { st != nil }
-        if st != nil { break }
-    }
-    guard let s = st else { throw ProbeError("no state returned") }
+    let (profile, s) = try identify(link)
     log("""
-        battery    \(batteryPercent(s.battery, max: s.batteryMax))%  (raw level \(s.battery)/\(s.batteryMax))
+        profile    \(profile.displayName)
+        battery    \(s.batteryLabel)
         firmware   \(s.firmware)
         ANC mode   \(s.ancMode.map { String(format: "0x%02X (%@)", $0, ANCMode(rawValue: $0)?.label ?? "?") } ?? "n/a")
-        ANC level  \(s.ancLevel.map { "\($0)/5" } ?? "n/a")
+        ANC level  \(s.adaptiveANC ? "Adaptive" : s.ancLevel.map { "\($0)/5" } ?? "n/a")
         EQ preset  \(s.eqPreset.map { String(format: "0x%02X", $0) } ?? "n/a")
         EQ bands   \(hex(s.eqBands))
                    \(s.eqBands.map { String(format: "%+.1f", eqDecibels($0)) }.joined(separator: " ")) dB
-        hosts      \(s.hostCount)
+        hosts      \(profile.supports(.multipoint) ? String(s.hostCount) : "n/a")
         """)
 }
 
@@ -497,7 +464,6 @@ func modeAppTest() throws {
         if p.cmd == Command(0x01, 0x01),
            let s = parseState(p.payload, profile: DeviceRegistry.resolve(state: p.payload, bluetoothName: "")) { st = s }
     }
-    log("handshake …")
     try handshake(link, profile: profile)
 
     func readBack(_ what: String) {
@@ -525,7 +491,7 @@ func modeAppTest() throws {
     pump(1.2); readBack("after flat")
 
     log("send ANC transparency")
-    try link.send(ancWrite(profile: profile, mode: .transparency, level: 5))
+    try link.send(ancWrite(profile: profile, mode: .transparency, level: 5, state: st))
     pump(1.2); readBack("after transparency")
 }
 
@@ -556,6 +522,14 @@ func modeScreenshot() throws {
         ancMode: modeByte, ancLevel: 4, hostCount: 2
     )
 
+    if args.str("model") == "3959" {
+        dev.profile = .r50iNC
+        dev.state?.model = "3959"
+        dev.state?.firmware = "01.65"
+        dev.state?.rightBattery = 9
+        dev.state?.hostCount = 1
+        dev.state?.soundSettings = [modeByte, 0x41, 0, 1, 1, 255, 2]
+    }
     let content = MenuContent(dev: dev)
         .background(Color(nsColor: .windowBackgroundColor))
         .environment(\.colorScheme, .dark)

@@ -74,6 +74,7 @@ func orderedControlChannels(preferred: [UInt8], advertised: [UInt8]) -> [UInt8] 
 /// This class is deliberately plain (no actor isolation) for that reason.
 final class RFCOMMLink: NSObject {
     private let device: IOBluetoothDevice
+    private lazy var earbudChannel = Self.r50Channel(device)
     private var channel: IOBluetoothRFCOMMChannel?
     private let parser = FrameParser()
     private var liveWrites = Set<UnsafeMutableRawPointer>()
@@ -98,6 +99,7 @@ final class RFCOMMLink: NSObject {
 
     static func pairedSoundcoreDevices() -> [PairedSoundcoreDevice] {
         let paired = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
+        let connected = Set(paired.filter { $0.isConnected() }.compactMap { $0.addressString })
         return paired.compactMap { device in
             guard let address = device.addressString,
                   DeviceRegistry.isLikelySoundcore(device.name ?? "") else { return nil }
@@ -105,9 +107,21 @@ final class RFCOMMLink: NSObject {
                                          name: device.name ?? "Soundcore device")
         }
         .sorted {
+            if connected.contains($0.address) != connected.contains($1.address) { return connected.contains($0.address) }
             let names = $0.name.localizedCaseInsensitiveCompare($1.name)
             return names == .orderedSame ? $0.address < $1.address : names == .orderedAscending
         }
+    }
+
+    // A3959 uses a vendor UUID. Channel 10 alone also matches unrelated models.
+    static func r50Channel(_ device: IOBluetoothDevice) -> UInt8? {
+        var uuid = UUID(uuidString: "0CF12D31-FAC3-4553-BD80-D6832E7B395B")!.uuid
+        var channel: BluetoothRFCOMMChannelID = 0
+        let service = IOBluetoothSDPUUID(bytes: &uuid, length: 16)
+        guard let record = device.getServiceRecord(for: service),
+              record.getRFCOMMChannelID(&channel) == kIOReturnSuccess,
+              blockedChannel(channel, device: device) == nil else { return nil }
+        return channel
     }
 
     static func advertisedChannels(device: IOBluetoothDevice) -> [UInt8] {
@@ -122,7 +136,8 @@ final class RFCOMMLink: NSObject {
 
     static func controlChannelCandidates(device: IOBluetoothDevice,
                                          preferred: [UInt8]) -> [UInt8] {
-        orderedControlChannels(preferred: preferred,
+        if let channel = r50Channel(device) { return [channel] }
+        return orderedControlChannels(preferred: preferred,
                                advertised: advertisedChannels(device: device))
     }
 
@@ -192,7 +207,7 @@ final class RFCOMMLink: NSObject {
         if let why = blockedChannel(channelID, device: device) {
             throw ProbeError("refusing channel \(channelID): \(why)")
         }
-        guard allowedChannels.contains(channelID) || profileChannels.contains(channelID) || anyChannel else {
+        guard allowedChannels.contains(channelID) || profileChannels.contains(channelID) || earbudChannel == channelID || anyChannel else {
             throw ProbeError("channel \(channelID) is not approved by discovery or a verified profile — pass --any-channel to override")
         }
 
@@ -226,6 +241,13 @@ final class RFCOMMLink: NSObject {
     }
 
     private func write(_ ch: IOBluetoothRFCOMMChannel, _ bytes: [UInt8]) throws {
+        if earbudChannel == ch.getID() {
+            guard bytes.count <= Int(ch.getMTU()) else { throw ProbeError("Packet exceeds RFCOMM MTU") }
+            var buffer = bytes
+            let result = ch.writeSync(&buffer, length: UInt16(bytes.count))
+            guard result == kIOReturnSuccess else { throw ProbeError("writeSync failed: \(ioReturnName(result))") }
+            return
+        }
         // writeAsync does not copy, so the buffer has to outlive the call.
         let p = UnsafeMutableRawPointer.allocate(byteCount: bytes.count, alignment: 1)
         bytes.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: bytes.count) }

@@ -10,7 +10,7 @@ enum DeviceFeature: String, CaseIterable {
 /// A verified family of write commands. Read-only profiles deliberately have
 /// no control protocol, even if their state blob can be partially decoded.
 enum DeviceControlProtocol {
-    case space2
+    case space2, r50iNC
 }
 
 /// Everything that varies between Soundcore models.
@@ -26,8 +26,7 @@ struct DeviceProfile {
     let nameMatches: [String]
     let displayName: String
 
-    /// Verified RFCOMM control channels, in preference order. An empty list
-    /// means discovery must rely on safe SDP candidates and the global fallback.
+    /// Fixed RFCOMM channels, in preference order. A3959 uses its SDP UUID instead.
     let rfcommChannels: [UInt8]
 
     let minStateLength: Int
@@ -79,12 +78,21 @@ extension DeviceProfile {
         controlProtocol: .space2
     )
 
+    static let r50iNC = DeviceProfile(
+        modelCode: "3959", nameMatches: ["r50i nc", "r50i-nc", "p30i"],
+        displayName: "Soundcore R50i NC", rfcommChannels: [],
+        minStateLength: 71, batteryOffset: 2, batteryMax: 9,
+        firmwareRange: 6...10, modelRange: 16...19,
+        eqPresetOffset: 32, eqBandsStart: 34, eqBandCount: 8,
+        ancModeOffset: 64, ancLevelOffset: 65, hostCountOffset: nil,
+        soundModeValues: space2.soundModeValues,
+        features: [.battery, .firmware, .soundMode, .ancLevel, .equaliser, .customEQ],
+        controlProtocol: .r50iNC
+    )
+
     /// Fallback for a Soundcore device we have never verified.
     ///
-    /// Deliberately read-only: battery and firmware sit at the same place on
-    /// every model we have seen, but sound-mode and EQ offsets do not, and
-    /// writing guessed offsets to unknown hardware is exactly how devices get
-    /// put into strange states.
+    /// Battery and firmware fields are tentative on unverified models.
     static let unknown = DeviceProfile(
         modelCode: "",
         nameMatches: ["soundcore", "anker"],
@@ -109,7 +117,7 @@ extension DeviceProfile {
 
 /// The set of models this build knows how to drive.
 enum DeviceRegistry {
-    static let all: [DeviceProfile] = [.space2]
+    static let all: [DeviceProfile] = [.space2, .r50iNC]
 
     /// Preferred: the model code the device reports about itself.
     static func profile(modelCode: String) -> DeviceProfile? {
@@ -121,7 +129,7 @@ enum DeviceRegistry {
     static func isLikelySoundcore(_ name: String) -> Bool {
         let n = name.lowercased()
         let hints = ["soundcore", "anker", "space", "liberty", "life ", "q30", "q45",
-                     "q20", "a40", "p40", "p20", "r50", "sport", "motion", "aerofit"]
+                     "q20", "a40", "p40", "p30i", "p20", "r50", "sport", "motion", "aerofit"]
         return hints.contains { n.contains($0) }
     }
 
@@ -136,11 +144,11 @@ enum DeviceRegistry {
         // A Bluetooth name is useful for discovery, but it is not sufficient
         // proof for enabling writes. Only the model code reported by the device
         // may resolve a write-capable profile.
-        let identityRange = DeviceProfile.unknown.modelRange
-        if state.count > identityRange.upperBound,
-           let code = String(bytes: state[identityRange], encoding: .ascii),
-           let exact = profile(modelCode: code) {
-            return exact
+        if R50iNC.matches(state) { return .r50iNC }
+        let range = DeviceProfile.space2.modelRange
+        if state.count > range.upperBound,
+           state[range].elementsEqual(DeviceProfile.space2.modelCode.utf8) {
+            return .space2
         }
         return .unknown
     }
@@ -158,6 +166,20 @@ struct DeviceState: Equatable {
     var ancMode: UInt8?
     var ancLevel: Int?
     var hostCount: Int
+    var rightBattery: Int?
+    var soundSettings: [UInt8]?
+
+    var adaptiveANC: Bool { soundSettings?[3] == 1 }
+
+    var lowestBatteryPercent: Int {
+        batteryPercent(min(battery, rightBattery ?? battery), max: batteryMax)
+    }
+
+    var batteryLabel: String {
+        let left = batteryPercent(battery, max: batteryMax)
+        guard let rightBattery else { return "\(left)%" }
+        return "L \(left)%  R \(batteryPercent(rightBattery, max: batteryMax))%"
+    }
 }
 
 func parseState(_ p: [UInt8], profile: DeviceProfile) -> DeviceState? {
@@ -178,6 +200,12 @@ func parseState(_ p: [UInt8], profile: DeviceProfile) -> DeviceState? {
         bands = Array(p[start..<(start + profile.eqBandCount)])
     }
 
+    let buds = profile.controlProtocol == .r50iNC
+    if buds && !R50iNC.matches(p) { return nil }
+    // On firmware 01.65 factory presets report FF instead of band values.
+    if buds, bands.allSatisfy({ $0 == 255 }) {
+        bands = eqPresets.values.first { R50iNC.presetID($0.id).first == p[32] }?.bands ?? []
+    }
     return DeviceState(
         battery: Int(byte(profile.batteryOffset) ?? 0),
         batteryMax: profile.batteryMax,
@@ -187,7 +215,9 @@ func parseState(_ p: [UInt8], profile: DeviceProfile) -> DeviceState? {
         eqBands: bands,
         ancMode: byte(profile.ancModeOffset),
         ancLevel: byte(profile.ancLevelOffset).map { Int($0 >> 4) },
-        hostCount: Int(byte(profile.hostCountOffset) ?? 1)
+        hostCount: Int(byte(profile.hostCountOffset) ?? 1),
+        rightBattery: buds ? Int(p[3]) : nil,
+        soundSettings: buds ? Array(p[64...70]) : nil
     )
 }
 

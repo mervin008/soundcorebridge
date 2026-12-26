@@ -2,7 +2,7 @@
 # Package the built binary as a menu bar app (LSUIElement = no Dock icon).
 set -e
 cd "$(dirname "$0")"
-swift build -c release --product soundcorectl
+swift build -c release --product soundcorectl "$@"
 APP="build/SoundcoreBridge.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

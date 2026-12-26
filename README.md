@@ -67,11 +67,20 @@ git clone https://github.com/mervin008/soundcorebridge
 cd soundcorebridge && ./make-app.sh
 ```
 
+For the R50i NC, build this checkout and open `build/SoundcoreBridge.app`.
+If the Swift compiler reports a missing `SwiftUIMacros` plugin with the macOS 27
+Command Line Tools and the 26.5 SDK is also installed, this build worked locally.
+
+```sh
+./make-app.sh --sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk --build-system native
+```
+
 ## Command line
 
 ```sh
 soundcorectl status
 soundcorectl anc nc --level 5
+soundcorectl anc nc --adaptive  # R50i NC / P30i
 soundcorectl eq rock
 soundcorectl eq "6,4,2,0,0,-2,-4,-6"
 soundcorectl support-report --out support-report.txt
@@ -82,8 +91,14 @@ soundcorectl support-report --out support-report.txt
 | Device | Status |
 |---|---|
 | Soundcore Space 2 | Full control |
+| [Soundcore R50i NC / P30i (A3959)](docs/r50i-nc.md) | Left and right battery, firmware, noise control, adaptive and manual ANC, presets and custom EQ |
 | Space One · Q45 · Life series | In progress |
 | Any other Soundcore model | Detected — battery and firmware only |
+
+The R50i NC was tested on firmware 01.65. The regular R50i is a different
+model. If the earbuds play audio but controls do not respond, close the
+Soundcore phone app and disconnect the other Bluetooth host temporarily.
+Quit the menu bar app before using the CLI so they do not compete for the port.
 
 More models are being added. A device gets write access once its behaviour has
 been confirmed on real hardware; until then it stays read-only rather than

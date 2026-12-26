@@ -70,7 +70,7 @@ func modeSelfTest() {
     for p in DeviceRegistry.all {
         if DeviceRegistry.profile(modelCode: p.modelCode)?.displayName != p.displayName { profileOK = false }
         if DeviceRegistry.profile(bluetoothName: p.nameMatches[0])?.modelCode != p.modelCode { profileOK = false }
-        if p.allowsWrites && p.rfcommChannels.isEmpty { profileOK = false }
+        if p.allowsWrites && p.rfcommChannels.isEmpty && p.controlProtocol != .r50iNC { profileOK = false }
     }
     if !profileOK { failures += 1 }
     log("  \(profileOK ? "PASS" : "FAIL")  \(DeviceRegistry.all.count) profile(s) resolve by model code and name")
@@ -114,6 +114,45 @@ func modeSelfTest() {
     let decodeOK = space2.modelCode == "1402" && decoded?.model == "1402" && decoded?.ancMode == 0x00
     if !decodeOK { failures += 1 }
     log("  \(decodeOK ? "PASS" : "FAIL")  Space 2 state blob decodes through its profile")
+
+    // Synthetic A3959 state with the layout observed on firmware 01.65.
+    var buds = [UInt8](repeating: 0, count: 91)
+    buds.replaceSubrange(0...5, with: [1, 1, 8, 6, 255, 255])
+    buds.replaceSubrange(6...19, with: "01.6501.653959".utf8)
+    buds.replaceSubrange(32...41, with: [2, 0] + [UInt8](repeating: 255, count: 8))
+    buds.replaceSubrange(64...70, with: [1, 0x51, 0, 1, 1, 255, 2])
+    let model = DeviceRegistry.resolve(state: buds, bluetoothName: "Renamed")
+    let state = parseState(buds, profile: model)
+    let earbudsOK = model.controlProtocol == .r50iNC && state?.batteryLabel == "L 90%  R 70%"
+        && state?.firmware == "01.65" && state?.adaptiveANC == true
+        && state?.eqBands == eqPresets["bassbooster"]?.bands
+        && DeviceRegistry.profile(bluetoothName: "soundcore P30i")?.modelCode == "3959"
+        && DeviceRegistry.profile(bluetoothName: "soundcore R50i") == nil
+    if !earbudsOK { failures += 1 }
+    log("  \(earbudsOK ? "PASS" : "FAIL")  A3959 identity, dual battery, firmware and factory EQ")
+
+    let short = DeviceRegistry.resolve(state: Array(buds.prefix(70)), bluetoothName: "R50i NC")
+    buds[19] = 48
+    let other = DeviceRegistry.resolve(state: buds, bluetoothName: "P30i")
+    let missing = try? ancWrite(profile: model, mode: .normal, level: nil)
+    let safe = !short.allowsWrites && !other.allowsWrites && missing == nil
+    if !safe { failures += 1 }
+    log("  \(safe ? "PASS" : "FAIL")  rejects incomplete or mismatched earbud identity and missing ANC state")
+
+    let anc = try? ancWrite(profile: model, mode: .noiseCancelling, level: 3, state: state)
+    let auto = try? ancWrite(profile: model, mode: .noiseCancelling, level: nil, adaptive: true, state: state)
+    let modesOK = anc == Frame.encode(Command(6, 129), payload: [0, 0x31, 0, 0, 1, 255, 2])
+        && auto == Frame.encode(Command(6, 129), payload: [0, 0x51, 0, 1, 1, 255, 2])
+    if !modesOK { failures += 1 }
+    log("  \(modesOK ? "PASS" : "FAIL")  A3959 manual and adaptive ANC preserve wind and scene")
+
+    let gains: [UInt8] = [101, 120, 161, 171, 171, 152, 133, 85]
+    let eq = try? eqWrite(profile: model, id: eqCustomID, bands: gains)
+    let payload = eqCustomID + gains + [120, 120, 118, 119, 124, 123, 124, 121, 123, 114, 120, 0]
+    let eqOK = eq == Frame.encode(Command(2, 131), payload: payload)
+        && R50iNC.presetID(eqPresets["bassbooster"]!.id) == [2, 0]
+    if !eqOK { failures += 1 }
+    log("  \(eqOK ? "PASS" : "FAIL")  A3959 custom EQ compensation and preset IDs")
 
     log("\nsupport reports")
     let verifiedReport = SupportReport(profile: space2, state: decoded, connected: true, channel: 30).text

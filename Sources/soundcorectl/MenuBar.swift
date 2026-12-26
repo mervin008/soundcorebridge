@@ -182,24 +182,26 @@ final class DeviceController: ObservableObject {
 
     // MARK: commands
 
-    func setANC(_ mode: ANCMode, level: Int) {
+    func setANC(_ mode: ANCMode, level: Int? = nil, adaptive: Bool = false) {
         let packet: [UInt8]
         do {
             guard connected else { throw ProbeError("device is not connected") }
-            packet = try ancWrite(profile: profile, mode: mode, level: UInt8(clamping: level))
+            packet = try ancWrite(profile: profile, mode: mode, level: level.map { UInt8(clamping: $0) },
+                                  adaptive: adaptive, state: state)
         } catch {
             applog("refused ANC write: \(error)")
             return
         }
         ui {
-            self.requestedLevel = level
+            if let level { self.requestedLevel = level }
             if var s = self.state {
                 s.ancMode = mode.rawValue
-                s.ancLevel = level
+                if let level { s.ancLevel = level }
+                if s.soundSettings != nil { s.soundSettings = Array(packet[9...15]) }
                 self.state = s
             }
         }
-        applog("setANC \(mode.label) level \(level)")
+        applog("setANC \(mode.label)")
         enqueue(packet)
     }
 
@@ -214,7 +216,7 @@ final class DeviceController: ObservableObject {
         }
         ui {
             if var s = self.state {
-                s.eqPreset = id.first
+                s.eqPreset = packet[9]
                 s.eqBands = bands
                 self.state = s
             }
@@ -313,18 +315,19 @@ final class DeviceController: ObservableObject {
 
             guard let identifiedProfile else {
                 applog("IDENTIFICATION FAILED: no valid state response")
+                let isR50 = RFCOMMLink.r50Channel(device) != nil
                 link.close()
                 ui {
                     self.connected = false
                     self.busy = false
-                    self.status = "Could not identify this device"
+                    self.status = isR50 ? "Disconnect other devices and close the phone app" : "Could not identify this device"
                 }
                 pump(3)
                 continue
             }
 
             if identifiedProfile.allowsWrites {
-                applog("device identified — running verified handshake")
+                applog("device identified — setting up controls")
                 do {
                     try handshake(link, profile: identifiedProfile)
                 } catch {
@@ -499,7 +502,7 @@ struct MenuContent: View {
     /// Everything accented in the popover follows the active listening mode.
     private var tint: Color { modeTint(dev.state?.ancMode, connected: dev.connected) }
     private var battery: Int? {
-        dev.state.map { batteryPercent($0.battery, max: $0.batteryMax) }
+        dev.state?.lowestBatteryPercent
     }
     private var activeModeTitle: String {
         guard let raw = dev.state?.ancMode, let mode = ANCMode(rawValue: raw) else { return "Identifying" }
@@ -507,6 +510,7 @@ struct MenuContent: View {
     }
     private var activePresetKey: String? {
         guard let id = dev.state?.eqPreset, id != eqCustomID.first else { return nil }
+        if dev.profile.controlProtocol == .r50iNC && id == 2 { return "bassbooster" }
         return eqPresetOrder.first(where: { eqPresets[$0.key]?.id.first == id })?.key
     }
     private var activePresetTitle: String {
@@ -619,7 +623,7 @@ struct MenuContent: View {
                         .lineLimit(1)
 
                     if let state = dev.state {
-                        Text("D\(state.model)  ·  Firmware \(state.firmware)")
+                        Text("\(state.rightBattery == nil ? "D" : "A")\(state.model)  ·  Firmware \(state.firmware)")
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                     } else {
@@ -635,8 +639,8 @@ struct MenuContent: View {
                     if dev.busy {
                         ProgressView().controlSize(.small)
                     } else if let battery {
-                        Text("\(battery)%")
-                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                        Text(dev.state?.batteryLabel ?? "")
+                            .font(.system(size: dev.state?.rightBattery == nil ? 22 : 12, weight: .bold, design: .rounded))
                             .monospacedDigit()
                         Text("BATTERY")
                             .font(.system(size: 8, weight: .bold))
@@ -713,14 +717,20 @@ struct MenuContent: View {
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("\(dev.state?.ancLevel ?? dev.requestedLevel) / 5")
+                        Text(dev.state?.adaptiveANC == true ? "Adaptive" : "\(dev.state?.ancLevel ?? dev.requestedLevel) / 5")
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundStyle(tint)
                     }
 
                     HStack(spacing: 4) {
+                        if dev.profile.controlProtocol == .r50iNC {
+                            Button("Auto") { dev.setANC(.noiseCancelling, adaptive: true) }
+                                .font(.caption.bold())
+                                .foregroundStyle(dev.state?.adaptiveANC == true ? tint : .primary)
+                                .help("Adaptive noise cancelling")
+                        }
                         ForEach(1...5, id: \.self) { level in
-                            let active = (dev.state?.ancLevel ?? dev.requestedLevel) == level
+                            let active = dev.state?.adaptiveANC != true && (dev.state?.ancLevel ?? dev.requestedLevel) == level
                             Button {
                                 dev.setANC(.noiseCancelling, level: level)
                             } label: {
@@ -751,7 +761,7 @@ struct MenuContent: View {
     private func ancModeButton(_ title: String, _ mode: ANCMode, icon: String) -> some View {
         let active = dev.state?.ancMode == mode.rawValue
         return Button {
-            dev.setANC(mode, level: dev.state?.ancLevel ?? 5)
+            dev.setANC(mode, level: dev.profile.controlProtocol == .r50iNC ? nil : dev.state?.ancLevel ?? 5)
         } label: {
             VStack(spacing: 7) {
                 ZStack {
@@ -832,7 +842,7 @@ struct MenuContent: View {
                     LazyVGrid(columns: presetColumns, alignment: .leading, spacing: 6) {
                         ForEach(eqPresetOrder, id: \.key) { preset in
                             let value = eqPresets[preset.key]!
-                            let active = dev.state?.eqPreset == value.id[0]
+                            let active = activePresetKey == preset.key
                             Button {
                                 dev.setEQ(id: value.id, bands: value.bands)
                             } label: {
@@ -864,7 +874,7 @@ struct MenuContent: View {
                     ForEach(quickPresetKeys, id: \.self) { key in
                         if let value = eqPresets[key] {
                             let title = eqPresetOrder.first(where: { $0.key == key })?.title ?? key.capitalized
-                            let active = dev.state?.eqPreset == value.id[0]
+                            let active = activePresetKey == key
                             Button {
                                 dev.setEQ(id: value.id, bands: value.bands)
                             } label: {
@@ -1115,7 +1125,7 @@ struct SoundcoreBridgeApp: App {
                 Image(systemName: "headphones")
                     .renderingMode(.template)
                 Text(dev.connected && dev.state != nil
-                     ? "\(batteryPercent(dev.state!.battery, max: dev.state!.batteryMax))%"
+                     ? "\(dev.state!.lowestBatteryPercent)%"
                      : "Soundcore")
             }
         }
