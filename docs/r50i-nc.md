@@ -12,6 +12,7 @@ Offsets are zero-based within the checksummed `01:01` response payload.
 
 | Bytes | Meaning |
 |---|---|
+| 0, 1 | Host earbud (0 left, 1 right) and whether the two earbuds are linked |
 | 2, 3 | Left and right battery, 0–9 representing 10–100% |
 | 6–10, 11–15 | Left and right firmware versions. The panel shows the left version |
 | 16–19 | ASCII model code 3959 at the beginning of the serial number |

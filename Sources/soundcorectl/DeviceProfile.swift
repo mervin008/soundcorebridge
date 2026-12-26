@@ -154,6 +154,19 @@ enum DeviceRegistry {
     }
 }
 
+enum EarbudConnection {
+    case leftOnly, rightOnly, both
+
+    init?(host: UInt8, linked: UInt8) {
+        switch (host, linked) {
+        case (0, 0): self = .leftOnly
+        case (1, 0): self = .rightOnly
+        case (0, 1), (1, 1): self = .both
+        default: return nil
+        }
+    }
+}
+
 /// A state blob decoded through a profile. Optional fields are nil when the
 /// model does not expose them.
 struct DeviceState: Equatable {
@@ -168,17 +181,29 @@ struct DeviceState: Equatable {
     var hostCount: Int
     var rightBattery: Int?
     var soundSettings: [UInt8]?
+    var earbudConnection: EarbudConnection?
 
     var adaptiveANC: Bool { soundSettings?[3] == 1 }
 
     var lowestBatteryPercent: Int {
-        batteryPercent(min(battery, rightBattery ?? battery), max: batteryMax)
+        let level: Int
+        switch earbudConnection {
+        case .leftOnly: level = battery
+        case .rightOnly: level = rightBattery ?? battery
+        default: level = min(battery, rightBattery ?? battery)
+        }
+        return batteryPercent(level, max: batteryMax)
     }
 
     var batteryLabel: String {
         let left = batteryPercent(battery, max: batteryMax)
         guard let rightBattery else { return "\(left)%" }
-        return "L \(left)%  R \(batteryPercent(rightBattery, max: batteryMax))%"
+        let right = batteryPercent(rightBattery, max: batteryMax)
+        switch earbudConnection {
+        case .leftOnly: return "L \(left)%"
+        case .rightOnly: return "R \(right)%"
+        default: return "L \(left)%  R \(right)%"
+        }
     }
 }
 
@@ -217,7 +242,8 @@ func parseState(_ p: [UInt8], profile: DeviceProfile) -> DeviceState? {
         ancLevel: byte(profile.ancLevelOffset).map { Int($0 >> 4) },
         hostCount: Int(byte(profile.hostCountOffset) ?? 1),
         rightBattery: buds ? Int(p[3]) : nil,
-        soundSettings: buds ? Array(p[64...70]) : nil
+        soundSettings: buds ? Array(p[64...70]) : nil,
+        earbudConnection: buds ? EarbudConnection(host: p[0], linked: p[1]) : nil
     )
 }
 

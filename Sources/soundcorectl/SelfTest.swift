@@ -131,6 +131,18 @@ func modeSelfTest() {
     if !earbudsOK { failures += 1 }
     log("  \(earbudsOK ? "PASS" : "FAIL")  A3959 identity, dual battery, firmware and factory EQ")
 
+    // Both battery bytes remain present when one earbud is in the case.
+    var singleBud = buds
+    singleBud[1] = 0
+    let rightOnly = parseState(singleBud, profile: model)
+    singleBud[0] = 0
+    let leftOnly = parseState(singleBud, profile: model)
+    let singleBudOK = rightOnly?.batteryLabel == "R 70%" && rightOnly?.lowestBatteryPercent == 70
+        && leftOnly?.batteryLabel == "L 90%" && leftOnly?.lowestBatteryPercent == 90
+        && state?.lowestBatteryPercent == 70
+    if !singleBudOK { failures += 1 }
+    log("  \(singleBudOK ? "PASS" : "FAIL")  A3959 ignores the docked earbud's battery")
+
     let short = DeviceRegistry.resolve(state: Array(buds.prefix(70)), bluetoothName: "R50i NC")
     buds[19] = 48
     let other = DeviceRegistry.resolve(state: buds, bluetoothName: "P30i")

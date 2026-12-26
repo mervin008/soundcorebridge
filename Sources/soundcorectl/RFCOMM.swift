@@ -88,6 +88,7 @@ final class RFCOMMLink: NSObject {
     var onRaw: (([UInt8]) -> Void)?
 
     var anyChannel = false
+    private var requiresConnectedDevice = false
     var profileChannels: Set<UInt8> = []
     var maxOpenAttempts = 20
     var verbose = false
@@ -145,11 +146,13 @@ final class RFCOMMLink: NSObject {
     /// retry budget needed by macOS RFCOMM; fallbacks fail faster.
     static func openControl(device: IOBluetoothDevice,
                             preferred: [UInt8],
+                            requiresConnectedDevice: Bool = false,
                             verbose: Bool = false) throws -> (link: RFCOMMLink, channel: UInt8) {
         let candidates = controlChannelCandidates(device: device, preferred: preferred)
         var failures: [String] = []
         for (index, channel) in candidates.enumerated() {
             let link = RFCOMMLink(device: device)
+            link.requiresConnectedDevice = requiresConnectedDevice
             link.verbose = verbose
             link.profileChannels = Set(preferred)
             link.maxOpenAttempts = index == 0 ? 20 : 4
@@ -184,7 +187,9 @@ final class RFCOMMLink: NSObject {
         openFailure = nil
         wasClosed = false
 
-        _ = device.openConnection()
+        if !requiresConnectedDevice {
+            _ = device.openConnection()
+        }
 
         var ch: IOBluetoothRFCOMMChannel?
         let r = device.openRFCOMMChannelAsync(&ch, withChannelID: channelID, delegate: self)
@@ -213,6 +218,9 @@ final class RFCOMMLink: NSObject {
 
         let liveness = Frame.encode(Command(0x01, 0x01))
         for attempt in 1...maxOpenAttempts {
+            if requiresConnectedDevice && !device.isConnected() {
+                throw ProbeError("Device is no longer connected in macOS")
+            }
             if let ch = openOnce(channelID: channelID, timeout: timeout) {
                 do {
                     try write(ch, liveness)

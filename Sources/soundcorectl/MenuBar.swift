@@ -267,7 +267,23 @@ final class DeviceController: ObservableObject {
                 self.state = nil
                 self.connected = false
             }
-            let preferredChannels = DeviceRegistry.profile(bluetoothName: rawName)?.rfcommChannels ?? []
+            let nameProfile = DeviceRegistry.profile(bluetoothName: rawName)
+            let waitForSystemConnection = nameProfile?.controlProtocol == .r50iNC
+                || RFCOMMLink.r50Channel(device) != nil
+            if waitForSystemConnection && !device.isConnected() {
+                applog("waiting for macOS Bluetooth connection")
+                ui {
+                    self.busy = false
+                    self.connectedChannel = nil
+                    self.status = "Waiting for earbuds to connect"
+                }
+                while running && preferredDeviceAddress() == currentAddress && !device.isConnected() {
+                    Thread.sleep(forTimeInterval: 2)
+                }
+                continue
+            }
+
+            let preferredChannels = nameProfile?.rfcommChannels ?? []
             let link: RFCOMMLink
             let openedChannel: UInt8
             applog("opening control channel on \(currentAddress) (\(rawName))")
@@ -275,7 +291,8 @@ final class DeviceController: ObservableObject {
 
             do {
                 let opened = try RFCOMMLink.openControl(device: device,
-                                                        preferred: preferredChannels)
+                                                        preferred: preferredChannels,
+                                                        requiresConnectedDevice: waitForSystemConnection)
                 link = opened.link
                 openedChannel = opened.channel
             } catch {
@@ -285,7 +302,7 @@ final class DeviceController: ObservableObject {
                     self.busy = false
                     self.status = "No control channel available"
                 }
-                pump(6)
+                if !waitForSystemConnection || device.isConnected() { pump(6) }
                 continue
             }
             applog("channel \(openedChannel) open")
@@ -352,7 +369,8 @@ final class DeviceController: ObservableObject {
             try? link.send(Command(0x01, 0x01))
 
             var lastPoll = Date()
-            while running && !link.wasClosed && preferredDeviceAddress() == currentAddress {
+            while running && !link.wasClosed && preferredDeviceAddress() == currentAddress
+                    && (!waitForSystemConnection || device.isConnected()) {
                 let packets = drain()
                 if !packets.isEmpty {
                     for packet in packets {
